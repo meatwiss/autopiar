@@ -1,6 +1,6 @@
 script_name('AutoPiar')
 script_author('meatwiss')
-script_version('1.1')
+script_version('1.1.1')
 require 'lib.moonloader'
 local ffi      = require 'ffi'
 local encoding = require 'encoding'
@@ -1861,7 +1861,7 @@ local function ensureEmojiTables()
         end
     end
 end
-local CELL, RENDER_PX, TEX_PER_FRAME = 48, 42, 12
+local CELL, RENDER_PX, TEX_PER_FRAME = 48, 42, 4
 local okCdef, cdefErr = pcall(ffi.cdef, [[
 typedef struct { long x, y; } ap_ftvec;
 typedef struct { unsigned int rows, width; int pitch; unsigned char* buffer; unsigned short num_grays; unsigned char pixel_mode; unsigned char palette_mode; void* palette; } ap_ftbitmap;
@@ -2034,26 +2034,7 @@ local function ftGlyph(face, cp)
     local w, h = tonumber(bm.width), tonumber(bm.rows)
     local mode = bm.pixel_mode
     if w == 0 or h == 0 or bm.buffer == nil or (mode ~= 7 and mode ~= 2) then return nil end
-    local pitch = bm.pitch
-    local px = ffi.new('uint8_t[?]', w * h * 4)
-    for y = 0, h - 1 do
-        local src = bm.buffer + y * pitch
-        for x = 0, w - 1 do
-            local d = (y * w + x) * 4
-            if mode == 7 then
-                local b, g, r, a = src[x * 4], src[x * 4 + 1], src[x * 4 + 2], src[x * 4 + 3]
-                if a > 0 and a < 255 then
-                    b = math.min(255, math.floor(b * 255 / a + 0.5))
-                    g = math.min(255, math.floor(g * 255 / a + 0.5))
-                    r = math.min(255, math.floor(r * 255 / a + 0.5))
-                end
-                px[d], px[d + 1], px[d + 2], px[d + 3] = b, g, r, a
-            else
-                px[d], px[d + 1], px[d + 2], px[d + 3] = 255, 255, 255, src[x]
-            end
-        end
-    end
-    return w, h, px
+    return w, h, bm.buffer, bm.pitch, mode
 end
 local function buildEmojiPixels(e)
     local cw, ch = CELL * e.cells, CELL
@@ -2064,9 +2045,9 @@ local function buildEmojiPixels(e)
     if first then order[#order + 1] = first end
     if second then order[#order + 1] = second end
     for _, f in ipairs(ft.extra) do order[#order + 1] = f end
-    local gw, gh, gp
+    local gw, gh, buf, pitch, mode
     for _, face in ipairs(order) do
-        gw, gh, gp = ftGlyph(face, e.cp)
+        gw, gh, buf, pitch, mode = ftGlyph(face, e.cp)
         if gw then break end
     end
     if not gw then return nil end
@@ -2078,11 +2059,22 @@ local function buildEmojiPixels(e)
     local out = ffi.new('uint8_t[?]', cw * ch * 4)
     for y = 0, dh - 1 do
         local sy = (scale == 1) and y or math.min(gh - 1, math.floor(y / scale))
+        local row = buf + sy * pitch
         for x = 0, dw - 1 do
             local sx = (scale == 1) and x or math.min(gw - 1, math.floor(x / scale))
-            local s = (sy * gw + sx) * 4
             local d = ((oy + y) * cw + ox + x) * 4
-            out[d], out[d + 1], out[d + 2], out[d + 3] = gp[s], gp[s + 1], gp[s + 2], gp[s + 3]
+            if mode == 7 then
+                local i = sx * 4
+                local b, g, r, al = row[i], row[i + 1], row[i + 2], row[i + 3]
+                if al > 0 and al < 255 then
+                    b = math.min(255, math.floor(b * 255 / al + 0.5))
+                    g = math.min(255, math.floor(g * 255 / al + 0.5))
+                    r = math.min(255, math.floor(r * 255 / al + 0.5))
+                end
+                out[d], out[d + 1], out[d + 2], out[d + 3] = b, g, r, al
+            else
+                out[d], out[d + 1], out[d + 2], out[d + 3] = 255, 255, 255, row[sx]
+            end
         end
     end
     return cw, ch, out
@@ -2207,15 +2199,51 @@ local function itemIcon(id, big)
     if iconBudget <= 0 or not itemsZip then return nil end
     iconBudget = iconBudget - 1
     local ok, res = pcall(function()
-        local data = zipRead(itemsZip, ent)
-        if not data then error('нет данных иконки', 0) end
-        local w, h, rgba = webp.decode(data)
-        local buf = ffi.new('uint8_t[?]', w * h * 4)
-        for i = 0, w * h - 1 do
-            buf[i * 4] = rgba[i * 4 + 3]
-            buf[i * 4 + 1] = rgba[i * 4 + 2]
-            buf[i * 4 + 2] = rgba[i * 4 + 1]
-            buf[i * 4 + 3] = rgba[i * 4 + 4]
+        local cpath = CONFIG_DIR .. '\\iconcache\\' .. key .. '.ic'
+        local w, h, buf
+        local fh = io.open(cpath, 'rb')
+        if fh then
+            local hd = fh:read(8)
+            if hd and #hd == 8 then
+                local cw, chh, cs = rd16(hd, 1), rd16(hd, 3), rd32(hd, 5)
+                if cs == ent.csize and cw > 0 and chh > 0 then
+                    local body = fh:read(cw * chh * 4)
+                    if body and #body == cw * chh * 4 then
+                        w, h = cw, chh
+                        buf = ffi.new('uint8_t[?]', #body)
+                        ffi.copy(buf, body, #body)
+                    end
+                end
+            end
+            fh:close()
+        end
+        if not buf then
+            local data = zipRead(itemsZip, ent)
+            if not data then error('нет данных иконки', 0) end
+            local rgba
+            w, h, rgba = webp.decode(data)
+            buf = ffi.new('uint8_t[?]', w * h * 4)
+            for i = 0, w * h - 1 do
+                buf[i * 4] = rgba[i * 4 + 3]
+                buf[i * 4 + 1] = rgba[i * 4 + 2]
+                buf[i * 4 + 2] = rgba[i * 4 + 1]
+                buf[i * 4 + 3] = rgba[i * 4 + 4]
+            end
+            pcall(function()
+                if not AP.iconDirOk then
+                    createDirectory(CONFIG_DIR)
+                    createDirectory(CONFIG_DIR .. '\\iconcache')
+                    AP.iconDirOk = true
+                end
+                local fo = io.open(cpath, 'wb')
+                if fo then
+                    local c = ent.csize
+                    fo:write(string.char(w % 256, math.floor(w / 256), h % 256, math.floor(h / 256),
+                        c % 256, math.floor(c / 256) % 256, math.floor(c / 65536) % 256, math.floor(c / 16777216) % 256))
+                    fo:write(ffi.string(buf, w * h * 4))
+                    fo:close()
+                end
+            end)
         end
         local t, mode
         if not d3dBroken then
@@ -2412,45 +2440,72 @@ local function drawEmojiGrid(panelH, size)
     elseif ft.warn ~= '' then
         imgui.TextDisabled(ft.warn)
     end
-    local spacing = imgui.GetStyle().ItemSpacing.x
+    local style = imgui.GetStyle()
+    local spacing, spY = style.ItemSpacing.x, style.ItemSpacing.y
     local avail = imgui.GetContentRegionAvail().x
+    local pad = 2
+    local rowH = size + pad * 2
+    local lineH = imgui.GetTextLineHeight()
+    local total = 0
+    for _, cat in ipairs(emojiCats) do total = total + #cat.items end
+    local key = math.floor(avail) .. '|' .. size .. '|' .. spacing .. '|' .. spY .. '|' .. lineH .. '|' .. #emojiCats .. '|' .. total
+    local lay = AP.gridLay
+    if not lay or lay.key ~= key then
+        local rows, y = {}, 0
+        for _, cat in ipairs(emojiCats) do
+            rows[#rows + 1] = { y = y, h = lineH, name = cat.name }
+            y = y + lineH + spY
+            local cur, x = nil, 0
+            for _, e in ipairs(cat.items) do
+                local w = size * e.cells + pad * 2
+                if cur == nil or x + spacing + w > avail then
+                    cur = { y = y, h = rowH, items = {} }
+                    rows[#rows + 1] = cur
+                    y = y + rowH + spY
+                    x = 0
+                else
+                    x = x + spacing
+                end
+                cur.items[#cur.items + 1] = { e = e, x = x, w = w }
+                x = x + w
+            end
+            y = y + spY
+        end
+        lay = { key = key, rows = rows, total = y }
+        AP.gridLay = lay
+    end
+    local x0, y0 = imgui.GetCursorPosX(), imgui.GetCursorPosY()
     local scrollY = imgui.GetScrollY()
+    local top = scrollY - y0 - 8
+    local bot = scrollY - y0 + panelH + 8
     local dl = imgui.GetWindowDrawList()
     local hoverCol = imgui.ColorConvertFloat4ToU32(imgui.ImVec4(0.80, 0.52, 0.16, 0.45))
-    local pad = 2
-    for _, cat in ipairs(emojiCats) do
-        imgui.TextDisabled(cat.name)
-        local x = 0
-        for _, e in ipairs(cat.items) do
-            local w = size * e.cells + pad * 2
-            if x > 0 then
-                if x + spacing + w <= avail then
-                    imgui.SameLine()
-                    x = x + spacing
-                else
-                    x = 0
+    for _, r in ipairs(lay.rows) do
+        if r.y > bot then break end
+        if r.y + r.h >= top then
+            if r.name then
+                imgui.SetCursorPos(imgui.ImVec2(x0, y0 + r.y))
+                imgui.TextDisabled(r.name)
+            else
+                for _, it in ipairs(r.items) do
+                    local e = it.e
+                    imgui.SetCursorPos(imgui.ImVec2(x0 + it.x, y0 + r.y))
+                    local p = imgui.GetCursorScreenPos()
+                    local clicked = imgui.InvisibleButton('##e' .. e.idx, imgui.ImVec2(it.w, rowH))
+                    if imgui.IsItemHovered() then
+                        dl:AddRectFilled(p, imgui.ImVec2(p.x + it.w, p.y + rowH), hoverCol, 4)
+                    end
+                    local tex = emojiTex(e)
+                    if tex then
+                        dl:AddImage(tex, imgui.ImVec2(p.x + pad, p.y + pad),
+                            imgui.ImVec2(p.x + pad + size * e.cells, p.y + pad + size), UV0, UV1, 0xFFFFFFFF)
+                    end
+                    if clicked then appendToken(':' .. e.name .. ':') end
                 end
             end
-            local cy = imgui.GetCursorPosY() - scrollY
-            local visible = cy > -(size + 8) and cy < panelH + 8
-            local p = imgui.GetCursorScreenPos()
-            local clicked = imgui.InvisibleButton('##e' .. e.idx, imgui.ImVec2(w, size + pad * 2))
-            local hovered = imgui.IsItemHovered()
-            if visible then
-                if hovered then
-                    dl:AddRectFilled(p, imgui.ImVec2(p.x + w, p.y + size + pad * 2), hoverCol, 4)
-                end
-                local tex = emojiTex(e)
-                if tex then
-                    dl:AddImage(tex, imgui.ImVec2(p.x + pad, p.y + pad),
-                        imgui.ImVec2(p.x + pad + size * e.cells, p.y + pad + size), UV0, UV1, 0xFFFFFFFF)
-                end
-            end
-            if clicked then appendToken(':' .. e.name .. ':') end
-            x = x + w
         end
-        imgui.Spacing()
     end
+    imgui.SetCursorPos(imgui.ImVec2(x0, y0 + lay.total))
     imgui.Dummy(imgui.ImVec2(0, 8))
     imgui.EndChild()
 end
@@ -3441,7 +3496,7 @@ function UPD.step(st)
             f:write(data)
             f:close()
             UPD.status = 'Готово, перезапускаю скрипт'
-            notify('Скрипт обновлён до v' .. tostring(info.version) .. ' и перезапускается. Если буквы в окне станут квадратами, перезайди в игру.')
+            notify('Скрипт обновлён до v' .. tostring(info.version) .. ' и перезапускается.')
             UPD.reloadAt = os.clock() + 0.7
             UPD.state = 'reload'
         end)
@@ -4036,11 +4091,11 @@ function AP.tick(now)
     end
     if now - (AP.trimAt or 0) > 2 then
         AP.trimAt = now
-        if not win[0] and now - AP.now > 5 then
+        if not win[0] and now - AP.now > 90 then
             if AP.texDirty then AP.releaseTextures(nil) end
         else
             local ic, em = AP.texStats()
-            if ic > 300 or em > 500 then AP.releaseTextures(8) end
+            if ic > 300 or em > 1200 then AP.releaseTextures(30) end
         end
     end
 end
@@ -5059,9 +5114,19 @@ function AP.inputGuard()
         sampSetChatInputEnabled(false)
     end
 end
-imgui.OnFrame(function() return win[0] end, function()
+imgui.OnFrame(function() return win[0] end, function(self)
     AP.now = os.clock()
     pcall(AP.inputGuard)
+    pcall(function()
+        if isKeyDown(0x02) then
+            if AP.camHold == nil then
+                AP.camHold = not imgui.GetIO().WantCaptureMouse
+            end
+        else
+            AP.camHold = nil
+        end
+        self.HideCursor = (AP.camHold == true)
+    end)
     if AP.needReset then AP.needReset = false pcall(AP.resetIO) end
     pcall(AP.unstick)
     local st = imgui.GetStyle()
